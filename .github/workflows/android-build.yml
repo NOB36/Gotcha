@@ -1,7 +1,13 @@
-name: Build Android APK
+name: Build Android APK (ZIP or source folder)
 
 on:
   workflow_dispatch:
+    inputs:
+      source_zip:
+        description: 'مسار ملف ZIP داخل المستودع (اتركه فارغاً للاكتشاف التلقائي)'
+        required: false
+        type: string
+        default: ''
   push:
     branches: [main, master]
   pull_request:
@@ -21,7 +27,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -41,18 +47,155 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Check Gradle and Java versions
+      # This step accepts either:
+      # 1) A ZIP archive committed to the repository (preferred for phone-only use), or
+      # 2) An already-extracted Gradle project.
+      - name: Find and extract Android project (ZIP supported)
+        id: source
+        env:
+          SOURCE_ZIP_INPUT: ${{ inputs.source_zip }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          WORKSPACE="$(realpath "$GITHUB_WORKSPACE")"
+          EXTRACT_DIR="$RUNNER_TEMP/godot-chatgpt-bridge-source"
+          mkdir -p "$EXTRACT_DIR"
+
+          archive_contains_app() {
+            local archive="$1"
+            local entries
+            entries="$(unzip -Z1 "$archive" 2>/dev/null)" || return 1
+            grep -Eq '(^|/)settings\.gradle(\.kts)?$' <<< "$entries" \
+              && grep -Eq '(^|/)app/build\.gradle(\.kts)?$' <<< "$entries"
+          }
+
+          ZIP_PATH=""
+          if [[ -n "${SOURCE_ZIP_INPUT:-}" ]]; then
+            # The manual input is a repository-relative path, e.g. MyProject.zip.
+            if [[ "$SOURCE_ZIP_INPUT" = /* ]]; then
+              echo "source_zip must be a path relative to the repository root." >&2
+              exit 1
+            fi
+            ZIP_PATH="$(realpath -e "$WORKSPACE/$SOURCE_ZIP_INPUT")"
+            case "$ZIP_PATH" in
+              "$WORKSPACE"/*) ;;
+              *) echo "The selected ZIP must be inside the repository." >&2; exit 1 ;;
+            esac
+            [[ -f "$ZIP_PATH" ]] || { echo "ZIP file not found: $SOURCE_ZIP_INPUT" >&2; exit 1; }
+            [[ "${ZIP_PATH,,}" == *.zip ]] || { echo "The selected file is not a .zip archive." >&2; exit 1; }
+            archive_contains_app "$ZIP_PATH" || {
+              echo "The selected ZIP does not contain a Gradle Android app (settings.gradle and app/build.gradle)." >&2
+              exit 1
+            }
+          else
+            # Automatically select ZIP files that actually contain this Android project.
+            mapfile -d '' ZIP_CANDIDATES < <(
+              while IFS= read -r -d '' file; do
+                if archive_contains_app "$file"; then
+                  printf '%s\0' "$file"
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' \
+                -not -path "$WORKSPACE/.git/*" \
+                -not -path "$WORKSPACE/.github/*" -print0)
+            )
+
+            if (( ${#ZIP_CANDIDATES[@]} == 1 )); then
+              ZIP_PATH="${ZIP_CANDIDATES[0]}"
+              echo "Detected project archive: ${ZIP_PATH#"$WORKSPACE"/}"
+            elif (( ${#ZIP_CANDIDATES[@]} > 1 )); then
+              echo "More than one ZIP contains an Android Gradle project. Set the source_zip workflow input to the desired archive path:" >&2
+              printf ' - %s\n' "${ZIP_CANDIDATES[@]#"$WORKSPACE"/}" >&2
+              exit 1
+            else
+              echo "No matching project ZIP found; checking for an already-extracted project."
+            fi
+          fi
+
+          if [[ -n "$ZIP_PATH" ]]; then
+            # Validate archive paths, reject symlinks/path traversal, then extract safely.
+            python3 - "$ZIP_PATH" "$EXTRACT_DIR" <<'PYTHON'
+          import pathlib
+          import stat
+          import sys
+          import zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              members = zf.infolist()
+              if not members:
+                  raise SystemExit("The selected ZIP archive is empty.")
+              for member in members:
+                  name = member.filename.replace("\\", "/")
+                  path = pathlib.PurePosixPath(name)
+                  mode = member.external_attr >> 16
+                  if path.is_absolute() or ".." in path.parts:
+                      raise SystemExit(f"Unsafe path in ZIP archive: {member.filename}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic links are not allowed in ZIP archives: {member.filename}")
+                  target = (destination / pathlib.Path(*path.parts)).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise SystemExit(f"ZIP entry escapes extraction directory: {member.filename}")
+              zf.extractall(destination)
+          PYTHON
+            SEARCH_ROOT="$EXTRACT_DIR"
+          else
+            SEARCH_ROOT="$WORKSPACE"
+          fi
+
+          # Locate the actual Gradle root. This supports archives with a top-level
+          # folder such as GodotChatGPTBridge/ as well as project files at ZIP root.
+          mapfile -d '' SETTINGS_FILES < <(
+            find "$SEARCH_ROOT" -type f \
+              \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) \
+              -not -path '*/.gradle/*' -print0
+          )
+
+          PROJECT_ROOTS=()
+          for settings_file in "${SETTINGS_FILES[@]}"; do
+            candidate="$(dirname "$settings_file")"
+            if [[ -f "$candidate/app/build.gradle.kts" || -f "$candidate/app/build.gradle" ]]; then
+              if [[ -f "$candidate/build.gradle.kts" || -f "$candidate/build.gradle" ]]; then
+                PROJECT_ROOTS+=("$candidate")
+              fi
+            fi
+          done
+
+          if (( ${#PROJECT_ROOTS[@]} != 1 )); then
+            echo "Expected exactly one Android Gradle project, found ${#PROJECT_ROOTS[@]}." >&2
+            echo "The ZIP must contain settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)." >&2
+            exit 1
+          fi
+
+          PROJECT_DIR="${PROJECT_ROOTS[0]}"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using Gradle project at: $PROJECT_DIR"
+          echo "Project files detected:"
+          ls -la "$PROJECT_DIR"
+
+      - name: Check Java and Gradle versions
         run: |
           java -version
           gradle --version
 
       - name: Build debug APK
-        run: gradle --no-daemon --stacktrace clean :app:assembleDebug
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: gradle --no-daemon --stacktrace -p "$PROJECT_DIR" clean :app:assembleDebug
+
+      - name: Stage APK artifact
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/godot-chatgpt-bridge-apk"
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" \
+            "$RUNNER_TEMP/godot-chatgpt-bridge-apk/GodotChatGPTBridge-debug.apk"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: GodotChatGPTBridge-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ runner.temp }}/godot-chatgpt-bridge-apk/GodotChatGPTBridge-debug.apk
           if-no-files-found: error
           retention-days: 14
